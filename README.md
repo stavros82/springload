@@ -71,7 +71,7 @@ The `stress.yaml` file acts as the declarative blueprint for load tests. The Spr
 
 ## 📊 Repository Traffic
 <!-- CLONE_STATS_START -->
-**All-Time Clones:** 1,290 | **All-Time Unique Cloners:** 769 *(Last Updated: 2026-12-01 13:34 UTC)*
+**All-Time Clones:** 1,312 | **All-Time Unique Cloners:** 783 *(Last Updated: 2026-12-02 19:36 UTC)*
 <!-- CLONE_STATS_END -->
 
 ---
