@@ -1,80 +1,84 @@
-# 🚀 HarStress (Project SpringLoad)
+# SpringLoad
 
-> **Multi-Engine, Multi-Source Load Testing Engine for Modern Java Backend Teams.**
+**Turn API definitions and real traffic captures into repeatable load tests—without hand-writing every request.**
 
-Skip manual request mapping and complex scripting. HarStress ingests browser Network traces (`.har`), OpenAPI/Swagger specifications, and API collections (such as Postman), parses them via a strategy pipeline into a clean `stress.yaml` blueprint, and executes high-concurrency stress tests using either **Java 21 Virtual Threads** or **Spring WebFlux (Reactive)**.
+SpringLoad is an open-source, self-hosted API load-testing tool for backend teams. Import a HAR capture, OpenAPI/Swagger document, Postman collection, JMeter plan, or an existing `stress.yaml`; inspect and tune the generated scenarios in a web UI; then run the test and watch live throughput, latency, and errors.
 
-## ✨ Core Features
+**Try it locally:** Java 22 is required. Start the app and open [http://localhost:8082](http://localhost:8082):
 
-*   **Runtime Multi-Engine Selection:** Select between **Java 21 Virtual Threads** and **Spring WebFlux (Reactive)** directly from the Web UI drop-down menu per test run—no Spring Profiles or server restarts required.
-*   **Multi-Source Strategy Parsing:** Pluggable parser engine using the Strategy Pattern to ingest browser `.har` network exports, OpenAPI/Swagger specifications, and API collections into a unified blueprint model.
-*   **Smart Asset Filtering & Sanitization:** Automatically filters out static assets (`.css`, `.js`, `.png`), parameterizes dynamic paths (e.g., turning `/api/owners/1` into `/api/owners/{id}`), and strips restricted transport headers.
-*   **Config-Driven & UI-Driven Setup:** Define test scenarios via a declarative `stress.yaml` file or directly through the web dashboard.
-*   **Declarative Blueprint Export:** Review and customize parsed scenarios on the interactive web dashboard and export finalized blueprints as standard `stress.yaml` files.
-*   **Real-time Streaming Metrics:** Stream real-time performance metrics (RPS, p50/p95/p99 latency, error rates) to the UI using Server-Sent Events (SSE).
+```bash
+git clone https://github.com/stavros82/springload.git
+cd springload
+./mvnw spring-boot:run
+```
 
-## ⚙️ Runtime Load Engine Selection
+On Windows, run `.\mvnw.cmd spring-boot:run`.
 
-HarStress allows selecting the execution engine dynamically from the UI drop-down control panel:
+## Why SpringLoad?
 
-| Engine | Tech Stack | Best For |
-| :--- | :--- | :--- |
-| **Virtual Threads** | Java 21+ Virtual Threads (`Executors.newVirtualThreadPerTaskExecutor()`) | High concurrency with familiar imperative code, standard Java `HttpClient`, and simple stack trace debugging. |
-| **Reactive / Non-Blocking** | Spring WebFlux, Project Reactor, Netty `WebClient` | Event-loop based, high-throughput non-blocking executions with minimal thread overhead. |
+Most teams already have API examples—in browser traffic, an API spec, or an existing test plan. SpringLoad turns those into an editable, reusable load-test blueprint, helping you get from API knowledge to a meaningful performance signal faster.
 
-## 🏗️ System Architecture
+- **Start from what you have:** Import `.har`, OpenAPI/Swagger JSON or YAML, Postman v2 collections, JMeter `.jmx`, or `stress.yaml`.
+- **Keep realistic request flows:** Review scenarios and extracted variables, configure endpoint weights, and tune concurrency, duration, and ramp-up.
+- **Choose an execution model:** Run with Java Virtual Threads or Spring WebFlux's reactive engine.
+- **See results as they happen:** Follow live requests-per-second, latency percentiles, and errors; review the generated report when the run completes.
+- **Reuse and automate:** Export the tuned setup as `stress.yaml` and configure latency and error-rate thresholds.
 
-### 1. Ingestion & Parsing Strategy Pipeline
-1. **Multi-Source Upload (`POST /api/v1/parse`):** Users upload a browser `.har` trace, Swagger/OpenAPI URL or file, or API collection payload.
-2. **Strategy Resolution:** The system delegates parsing to the appropriate concrete strategy implementation (`HarParserStrategy`, `SwaggerParserStrategy`, etc.) via a Spring-managed Strategy/Factory pattern.
-3. **Blueprint Normalization & Export:** Strips browser noise, parameterizes path parameters, sanitizes headers, and outputs a normalized `StressConfig` preview that can be exported directly as a `stress.yaml` file (`POST /api/v1/parse/export`).
+## Quick start
 
-### 2. Execution & Real-Time Streaming Architecture
-*   **Dynamic Engine Dispatch:** The backend inspects the target engine parameter passed in the UI payload (`VIRTUAL_THREADS` or `REACTIVE`) and dispatches the execution task to the corresponding execution service implementation.
-*   **Thread-Safe Metrics Collector:** Logs response status codes and sub-millisecond execution times (`System.nanoTime()`) into thread-safe atomic accumulators during active test runs.
-*   **SSE Emitter & Dashboard:** Pushes real-time metric snapshots over SSE (`/api/v1/test/stream/{testId}`) to render latency percentiles and throughput charts in Chart.js.
+1. Start SpringLoad with the command above.
+2. Open [http://localhost:8082](http://localhost:8082).
+3. Choose the format of an API artifact and upload it.
+4. Review the parsed scenarios, set the target base URL and load settings, then choose an execution engine.
+5. Launch the test to watch live metrics, or export the setup as `stress.yaml` to run again later.
 
-## 📜 The `stress.yaml` Blueprint
+SpringLoad generates requests to the configured target. **Only run tests against systems you own or have explicit permission to test.** Begin with low concurrency and increase it gradually.
 
-The `stress.yaml` file acts as the declarative blueprint for load tests. The Spring Boot application parses this file at runtime (using Jackson YAML) into Java Configuration POJOs (`StressConfig`) to drive execution loops.
+## Example blueprint
 
-**Key Capabilities:**
-*   **Engine & Concurrency Settings:** Specifies the target execution engine and concurrency level.
-*   **Load Distribution Strategy:** Defines weighted scenario splits across concurrent execution loops.
-*   **Runtime Variable Injection:** Resolves placeholder syntax (e.g., `${AUTH_TOKEN}`, `${random.uuid}`) prior to request execution.
-*   **Threshold Evaluation:** Evaluates percentiles (p50, p90, p95, p99) against rule assertions for CI/CD pipeline pass/fail status.
+`stress.yaml` is a portable, editable description of a test:
 
-## 🚀 Getting Started
+```yaml
+name: health-check
+targetBaseUrl: http://localhost:8080
+execution:
+  concurrency: 10
+  durationSeconds: 30
+  rampUpSeconds: 5
+scenarios:
+  - name: check-health
+    method: GET
+    path: /health
+    weight: 100
+    enabled: true
+thresholds:
+  p95LatencyMs: 200
+  p99LatencyMs: 500
+  maxErrorPercentage: 1.0
+```
 
-### Prerequisites
-* Java 21+
-* Maven
+## Contributing
 
-### How to Run
-1. Start the Spring Boot application locally:
-   ```bash
-   ./mvnw spring-boot:run
-   ```
-2. Open your browser and navigate to the Control Center:
-   ```text
-   http://localhost:8080/index.html
-   ```
-3. Drag and drop any `.har` file, Swagger spec, or API collection into the drop zone.
-4. Select your preferred execution engine (**Virtual Threads** or **Reactive WebFlux**), tweak routes/concurrency on the dashboard, and click **Launch Stress Test** or **Export stress.yaml**.
+Contributions are welcome—bug reports, clearer documentation, and focused improvements all help. Please open an issue to discuss larger changes, then submit a pull request with a concise description of the behavior changed.
 
-## 🧪 Recommended Experiment Plan
+To run the test suite locally:
 
-1.  **Baseline Test (Low Load):** 10 concurrent requests for 15 seconds. Ensure ~10–15ms average latency with 0% error rate.
-2.  **Concurrency Load Test (Medium Load):** 200 virtual threads/users. Measure thread contention, HikariCP database connection pool wait times, and p95/p99 tail latency spikes.
-3.  **Breaking Point / Spike Test (High Load):** 1,000+ concurrent connections. Observe `HTTP 503 Service Unavailable` or `SocketTimeoutException` errors as the target Spring app exhausts resource pools.
+```bash
+./mvnw test
+```
 
+On Windows, use `.\mvnw.cmd test`.
 
-## 📊 Repository Traffic
+## Support the project
+
+If SpringLoad is useful to you, **[star the repository](https://github.com/stavros82/springload)** to help others discover it. You can also [sponsor ongoing development](https://github.com/sponsors/stavros82).
+
+## Repository traffic
+
 <!-- CLONE_STATS_START -->
 **All-Time Clones:** 1,507 | **All-Time Unique Cloners:** 907 *(Last Updated: 2026-12-19 03:28 UTC)*
 <!-- CLONE_STATS_END -->
 
 ---
-[Explore this project in Gemini Notebook](https://notebook.google.com/notebook/b6806e2b-7226-4b8a-abf7-9687dd9aba4f)
 
-*Developed and maintained by Stavros Nicolaou | Larnaca, Cyprus*
+Maintained by [Stavros Nicolaou](https://github.com/stavros82) · Larnaca, Cyprus
