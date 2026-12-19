@@ -73,6 +73,8 @@ On Windows, use `.\mvnw.cmd test`.
 
 If SpringLoad is useful to you, **[star the repository](https://github.com/stavros82/springload)** to help others discover it. You can also [sponsor ongoing development](https://github.com/sponsors/stavros82).
 
+Explore the project in the [public Gemini Notebook](https://notebook.google.com/notebook/b6806e2b-7226-4b8a-abf7-9687dd9aba4f).
+
 ## Repository traffic
 
 <!-- CLONE_STATS_START -->
