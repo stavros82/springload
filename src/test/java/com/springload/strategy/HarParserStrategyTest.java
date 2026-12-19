@@ -1,12 +1,16 @@
 package com.springload.strategy;
 
 import com.springload.dto.StressConfig;
+import com.springload.util.DynamicVariableResolver;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HarParserStrategyTest {
@@ -85,9 +89,7 @@ class HarParserStrategyTest {
 
         StressConfig config = parse(json);
 
-        assertTrue(config.scenarios().get(1).path().contains("${"));
-        assertTrue(config.scenarios().get(1).path().contains("pollId") || config.scenarios().get(1).path().contains("id"));
-        assertTrue(!config.scenarios().get(1).path().contains("{id}"));
+        assertEquals("/polls/${path_1}/votes", config.scenarios().get(1).path());
     }
 
     @Test
@@ -103,7 +105,7 @@ class HarParserStrategyTest {
     }
 
     @Test
-    void skipsOversizedCorrelationValuesToAvoidHeapPressure() {
+    void correlatesLowEntropyIdsLocallyWithoutRetainingOversizedValues() {
         String largeValue = "X".repeat(2000);
         String json = "{"
                 + "\"log\":{"
@@ -119,7 +121,8 @@ class HarParserStrategyTest {
 
         StressConfig config = parse(json);
 
-        assertEquals("/polls/{id}/votes", config.scenarios().get(1).path());
+        assertEquals("/polls/${path_1}/votes", config.scenarios().get(1).path());
+        assertTrue(config.scenarios().get(1).body().contains("\"pollId\":\"${pollId}\""));
     }
 
     @Test
@@ -153,5 +156,113 @@ class HarParserStrategyTest {
         assertEquals("application/json", config.scenarios().get(0).headers().get("Accept"));
         assertEquals(null, config.scenarios().get(0).headers().get("Referer"));
         assertEquals(null, config.scenarios().get(0).headers().get("Origin"));
+    }
+
+    @Test
+    void correlatesOnlyProvedSelectorsAndRedactsSensitiveHarValues() {
+        String token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature";
+        String json = """
+                {
+                  "log": {
+                    "version": "1.2",
+                    "entries": [
+                      {
+                        "request": {"method":"GET","url":"https://api.example.com/login"},
+                        "response": {"content":{"text":"{\\"token\\":\\"%s\\",\\"success\\":true}"},"headers":[]}
+                      },
+                      {
+                        "request": {
+                          "method":"POST",
+                          "url":"https://api.example.com/action",
+                          "headers":[{"name":"Authorization","value":"%s"}],
+                          "postData":{"text":"{\\"refreshToken\\":\\"%s\\",\\"password\\":\\"private-password\\"}"}
+                        },
+                        "response": {"content":{"text":"{\\"success\\":false}"},"headers":[]}
+                      }
+                    ]
+                  }
+                }
+                """.formatted(token, token, token);
+
+        StressConfig config = parse(json);
+        var source = config.scenarios().get(0);
+        var downstream = config.scenarios().get(1);
+
+        assertEquals("$.token", source.extractedVariables().get("Authorization"));
+        assertEquals("${Authorization}", downstream.headers().get("Authorization"));
+        assertTrue(downstream.body().contains("${refreshToken}"));
+        assertTrue(downstream.body().contains("[REDACTED]"));
+        assertFalse(downstream.body().contains(token));
+        assertFalse(downstream.body().contains("private-password"));
+        assertEquals("true", downstream.responseAssertions().get("$.success"));
+    }
+
+    @Test
+    void buildsAndProvesSecretFreeRegexExtractionForTextResponses() {
+        String token = "abc123.jwt.tokens";
+        String json = """
+                {
+                  "log": {
+                    "version": "1.2",
+                    "entries": [
+                      {
+                        "request": {"method":"GET","url":"https://api.example.com/session"},
+                        "response": {"content":{"text":"session=%s"},"headers":[]}
+                      },
+                      {
+                        "request": {
+                          "method":"GET",
+                          "url":"https://api.example.com/orders?session=%s",
+                          "queryString":[{"name":"session","value":"%s"}]
+                        },
+                        "response": {"content":{"text":"ok"},"headers":[]}
+                      }
+                    ]
+                  }
+                }
+                """.formatted(token, token, token);
+
+        StressConfig config = parse(json);
+        String selector = config.scenarios().get(0).extractedVariables().get("session");
+
+        assertNotNull(selector);
+        assertFalse(selector.contains(token));
+        assertEquals(token, DynamicVariableResolver.extract(
+                config.scenarios().get(0).extractedVariables(), "session=" + token, Map.of()).get("session"));
+        assertEquals("${session}", config.scenarios().get(1).queryParams().get("session"));
+    }
+
+    @Test
+    void assignsDistinctVariablesWhenSameRequestFieldUsesDifferentTokens() {
+        String first = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature-one";
+        String second = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIyIn0.signature-two";
+        String json = """
+                {
+                  "log": {
+                    "version": "1.2",
+                    "entries": [
+                      {
+                        "request": {"method":"GET","url":"https://api.example.com/login"},
+                        "response": {"content":{"text":"{\\"first\\":\\"%s\\",\\"second\\":\\"%s\\"}"},"headers":[]}
+                      },
+                      {
+                        "request": {"method":"GET","url":"https://api.example.com/one","headers":[{"name":"Authorization","value":"%s"}]},
+                        "response": {"content":{"text":"{}"},"headers":[]}
+                      },
+                      {
+                        "request": {"method":"GET","url":"https://api.example.com/two","headers":[{"name":"Authorization","value":"%s"}]},
+                        "response": {"content":{"text":"{}"},"headers":[]}
+                      }
+                    ]
+                  }
+                }
+                """.formatted(first, second, first, second);
+
+        StressConfig config = parse(json);
+
+        assertEquals("${Authorization}", config.scenarios().get(1).headers().get("Authorization"));
+        assertEquals("${Authorization_2}", config.scenarios().get(2).headers().get("Authorization"));
+        assertEquals("$.first", config.scenarios().get(0).extractedVariables().get("Authorization"));
+        assertEquals("$.second", config.scenarios().get(0).extractedVariables().get("Authorization_2"));
     }
 }

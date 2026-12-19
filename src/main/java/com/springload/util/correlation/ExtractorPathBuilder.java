@@ -2,10 +2,11 @@ package com.springload.util.correlation;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.springload.util.DynamicVariableResolver;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -48,7 +49,24 @@ public final class ExtractorPathBuilder {
         if (candidateValue == null || candidateValue.isBlank()) {
             return null;
         }
-        return "(?s).*" + Pattern.quote(candidateValue) + ".*";
+        StringBuilder candidatePattern = new StringBuilder();
+        int runStart = 0;
+        while (runStart < candidateValue.length()) {
+            char current = candidateValue.charAt(runStart);
+            String characterClass = characterClass(current);
+            int runEnd = runStart + 1;
+            while (runEnd < candidateValue.length()
+                    && characterClass.equals(characterClass(candidateValue.charAt(runEnd)))) {
+                runEnd++;
+            }
+            if (characterClass.isEmpty()) {
+                candidatePattern.append(Pattern.quote(candidateValue.substring(runStart, runEnd)));
+            } else {
+                candidatePattern.append(characterClass).append('{').append(runEnd - runStart).append('}');
+            }
+            runStart = runEnd;
+        }
+        return "(?<![A-Za-z0-9])(" + candidatePattern + ")(?![A-Za-z0-9])";
     }
 
     public static String buildRegexPattern(String candidateValue) {
@@ -72,28 +90,24 @@ public final class ExtractorPathBuilder {
                 return false;
             }
             String captured = matcher.group(1).trim();
-            return normalizedValue == null || captured.equals(normalizedValue)
-                    || captured.contains(normalizedValue == null ? "" : normalizedValue);
+            return normalizedValue == null || captured.equals(normalizedValue);
         }
 
         if (path.startsWith("$")) {
-            try {
-                JsonNode root = JSON.readTree(responseBody);
-                String actual = resolveJsonPath(root, path);
-                return actual != null && (normalizedValue == null || actual.equals(normalizedValue));
-            } catch (Exception ignored) {
-                return false;
-            }
+            String actual = DynamicVariableResolver.extract(
+                    Map.of("candidate", path), responseBody, Map.of()).get("candidate");
+            return actual != null && (normalizedValue == null || actual.equals(normalizedValue));
         }
 
         try {
             Matcher matcher = Pattern.compile(path, Pattern.DOTALL).matcher(responseBody);
-            if (!matcher.find()) {
-                return false;
+            while (matcher.find()) {
+                String matched = matcher.groupCount() > 0 ? matcher.group(1) : matcher.group();
+                if (normalizedValue == null || matched.equals(normalizedValue)) {
+                    return true;
+                }
             }
-            String matched = matcher.groupCount() > 0 ? matcher.group(1) : matcher.group();
-            return normalizedValue == null || matched.equals(normalizedValue)
-                    || matched.contains(normalizedValue == null ? "" : normalizedValue);
+            return false;
         } catch (Exception ignored) {
             return false;
         }
@@ -114,7 +128,10 @@ public final class ExtractorPathBuilder {
 
         if (node.isObject()) {
             node.fields().forEachRemaining(entry -> {
-                String nextPath = currentPath.equals("$") ? "$." + entry.getKey() : currentPath + "." + entry.getKey();
+                String key = entry.getKey();
+                String nextPath = key.matches("[A-Za-z_$][A-Za-z0-9_$]*")
+                        ? currentPath + "." + key
+                        : currentPath + "['" + key.replace("\\", "\\\\").replace("'", "\\'") + "']";
                 collectJsonPaths(entry.getValue(), nextPath, candidateValue, results);
             });
             return;
@@ -130,40 +147,31 @@ public final class ExtractorPathBuilder {
         }
     }
 
-    private static String resolveJsonPath(JsonNode root, String path) {
-        if (root == null || path == null || path.isBlank()) {
-            return null;
+    private static String characterClass(char value) {
+        if (value >= 'a' && value <= 'z') {
+            return "[a-z]";
         }
-        JsonNode current = root;
-        String normalized = path.startsWith("$") ? path.substring(1) : path;
-        String[] segments = normalized.split("\\.");
-        for (String segment : segments) {
-            if (segment == null || segment.isBlank()) {
-                continue;
-            }
-            String key = segment;
-            int arrayIndex = -1;
-            int indexStart = key.indexOf('[');
-            if (indexStart >= 0) {
-                int indexEnd = key.indexOf(']', indexStart);
-                if (indexEnd > indexStart) {
-                    String numeric = key.substring(indexStart + 1, indexEnd);
-                    if (numeric.matches("\\d+")) {
-                        arrayIndex = Integer.parseInt(numeric);
-                    }
-                    key = key.substring(0, indexStart);
-                }
-            }
-            if (!key.isBlank()) {
-                current = current.path(key);
-            }
-            if (arrayIndex >= 0 && current != null && current.isArray()) {
-                current = current.path(arrayIndex);
-            }
-            if (current == null || current.isMissingNode()) {
-                return null;
-            }
+        if (value >= 'A' && value <= 'Z') {
+            return "[A-Z]";
         }
-        return current.isValueNode() ? current.asText() : current.toString();
+        if (value >= '0' && value <= '9') {
+            return "[0-9]";
+        }
+        if (value == '_') {
+            return "_";
+        }
+        if (value == '-') {
+            return "-";
+        }
+        if (value == '.') {
+            return "\\.";
+        }
+        if (value == '/') {
+            return "/";
+        }
+        if (value == ':') {
+            return ":";
+        }
+        return "";
     }
 }

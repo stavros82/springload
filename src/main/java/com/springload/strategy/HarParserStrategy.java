@@ -10,19 +10,18 @@ import com.springload.dto.StressConfig;
 import com.springload.dto.Thresholds;
 import com.springload.util.correlation.ExtractorPathBuilder;
 import com.springload.util.correlation.HarCorrelationScanner;
+import com.springload.util.correlation.HarSanitizer;
+import com.springload.util.correlation.UniquenessScorer;
 import org.springframework.stereotype.Component;
 
 import java.io.InputStream;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 @Component
 public class HarParserStrategy implements StressConfigParserStrategy {
@@ -142,20 +141,23 @@ public class HarParserStrategy implements StressConfigParserStrategy {
                 extractResponseBody(entry.path("response")),
                 extractResponseHeaders(entry.path("response"))
         );
+        Map<String, String> responseAssertions = buildResponseAssertions(
+                extractResponseBody(entry.path("response")));
         ScenarioConfig scenario = new ScenarioConfig(
                 name,
                 method,
                 path,
                 1,
-                headers,
-                queryParams,
-                body,
+                HarSanitizer.sanitizeHeaders(headers),
+                HarSanitizer.sanitizeParameters(queryParams),
+                HarSanitizer.sanitizeBody(body),
                 true,
                 true,
                 Map.of(),
                 null,
                 null,
-                null
+                null,
+                responseAssertions
         );
         return new ParsedHarRow(requestUrl, harEntry, scenario);
     }
@@ -183,19 +185,36 @@ public class HarParserStrategy implements StressConfigParserStrategy {
 
             ScenarioConfig upstream = resolved.get(upstreamIndex);
             ScenarioConfig downstream = resolved.get(downstreamIndex);
-            String variableName = inferVariableName(match.parameterName(), match.parameterValue(), match.value());
-
             String selector = buildExtractionSelector(harEntries.get(upstreamIndex), match.value());
-            Map<String, String> upstreamExtracts = new LinkedHashMap<>(upstream.extractedVariables() == null ? Map.of() : upstream.extractedVariables());
-            if (selector != null && !selector.isBlank()) {
-                upstreamExtracts.put(variableName, selector);
+            if (selector == null || selector.isBlank()) {
+                continue;
             }
+            Map<String, String> upstreamExtracts = new LinkedHashMap<>(upstream.extractedVariables() == null ? Map.of() : upstream.extractedVariables());
+            String variableName = uniqueVariableName(
+                    upstreamExtracts,
+                    inferVariableName(match.parameterName(), match.parameterValue(), match.value()),
+                    selector);
+            upstreamExtracts.put(variableName, selector);
             resolved.set(upstreamIndex, withExtractedVariables(upstream, upstreamExtracts));
 
             downstream = replaceDownstreamValue(downstream, variableName, match.parameterName(), match.parameterValue());
             resolved.set(downstreamIndex, downstream);
         }
         return resolved;
+    }
+
+    private String uniqueVariableName(Map<String, String> extractions, String preferred, String selector) {
+        String currentSelector = extractions.get(preferred);
+        if (currentSelector == null || currentSelector.equals(selector)) {
+            return preferred;
+        }
+        int suffix = 2;
+        String candidate;
+        do {
+            candidate = preferred + "_" + suffix++;
+            currentSelector = extractions.get(candidate);
+        } while (currentSelector != null && !currentSelector.equals(selector));
+        return candidate;
     }
 
     private Integer resolveMatchIndex(int index, int size) {
@@ -207,26 +226,45 @@ public class HarParserStrategy implements StressConfigParserStrategy {
 
     private String buildExtractionSelector(HarCorrelationScanner.HarEntry entry, String value) {
         if (entry == null) {
-            return ExtractorPathBuilder.buildRegexFallback(value);
+            return null;
         }
         String jsonPath = ExtractorPathBuilder.buildJsonPath(entry.responseBody(), value);
-        if (jsonPath != null && !jsonPath.isBlank()) {
+        if (jsonPath != null && ExtractorPathBuilder.validateExtraction(entry.responseBody(), jsonPath, value)) {
             return jsonPath;
         }
         if (entry.responseHeaders() != null) {
             for (Map.Entry<String, List<String>> responseHeader : entry.responseHeaders().entrySet()) {
                 for (String headerValue : responseHeader.getValue()) {
                     if (value.equals(headerValue)) {
-                        return "header:" + responseHeader.getKey();
+                        String selector = ExtractorPathBuilder.buildHeaderPath(responseHeader.getKey());
+                        if (ExtractorPathBuilder.validateExtraction(
+                                responseHeader.getKey() + ": " + headerValue, selector, value)) {
+                            return selector;
+                        }
                     }
                 }
             }
         }
-        return ExtractorPathBuilder.buildRegexFallback(value);
+        String regex = ExtractorPathBuilder.buildRegexFallback(value);
+        return ExtractorPathBuilder.validateExtraction(entry.responseBody(), regex, value) ? regex : null;
     }
 
     private String inferVariableName(String parameterName, String parameterValue, String value) {
-        String candidate = parameterName != null && !parameterName.isBlank() ? parameterName : parameterValue;
+        if (parameterName != null && parameterName.startsWith("path:")) {
+            return "path_" + parameterName.substring("path:".length());
+        }
+        String candidate = parameterName;
+        if (candidate != null) {
+            for (String prefix : List.of("query:", "header:", "body:")) {
+                if (candidate.startsWith(prefix)) {
+                    candidate = candidate.substring(prefix.length());
+                    break;
+                }
+            }
+        }
+        if (candidate == null || candidate.isBlank()) {
+            candidate = parameterValue;
+        }
         if (candidate == null || candidate.isBlank()) {
             candidate = value;
         }
@@ -254,7 +292,8 @@ public class HarParserStrategy implements StressConfigParserStrategy {
                 extractedVariables,
                 scenario.pathTemplate(),
                 scenario.bodyTemplate(),
-                scenario.variableOverrides()
+                scenario.variableOverrides(),
+                scenario.responseAssertions()
         );
     }
 
@@ -263,33 +302,53 @@ public class HarParserStrategy implements StressConfigParserStrategy {
         Map<String, String> queryParams = new LinkedHashMap<>(scenario.queryParams() == null ? Map.of() : scenario.queryParams());
         String body = scenario.body();
         String path = scenario.path();
+        boolean highUniqueness = UniquenessScorer.isHighUniqueness(matchedValue);
 
-        if (parameterName != null && !parameterName.isBlank() && queryParams.containsKey(parameterName)) {
-            queryParams.put(parameterName, "${" + variableName + "}");
-        } else {
+        if (parameterName != null && parameterName.startsWith("query:")
+                && queryParams.containsKey(parameterName.substring("query:".length()))) {
+            queryParams.put(parameterName.substring("query:".length()), "${" + variableName + "}");
+        } else if (highUniqueness) {
             for (Map.Entry<String, String> entry : queryParams.entrySet()) {
-                if (entry.getValue() != null && entry.getValue().equals(matchedValue)) {
+                if (matchedValue.equals(entry.getValue())) {
                     queryParams.put(entry.getKey(), "${" + variableName + "}");
                 }
             }
         }
 
-        for (Map.Entry<String, String> entry : headers.entrySet()) {
-            if (entry.getValue() != null && entry.getValue().equals(matchedValue)) {
-                headers.put(entry.getKey(), "${" + variableName + "}");
+        String headerName = parameterName != null && parameterName.startsWith("header:")
+                ? parameterName.substring("header:".length())
+                : null;
+        if (headerName != null && HarSanitizer.isSensitiveHeaderName(headerName)) {
+            headers.put(headerName, "${" + variableName + "}");
+        } else if (highUniqueness) {
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                if (matchedValue.equals(entry.getValue())) {
+                    headers.put(entry.getKey(), "${" + variableName + "}");
+                }
             }
         }
 
-        if (canSafelyReplace(matchedValue)) {
-            if (body != null && body.contains(matchedValue)) {
+        if (headerName != null && headers.containsKey(headerName)
+                && matchedValue.equals(headers.get(headerName))) {
+            headers.put(headerName, "${" + variableName + "}");
+        }
+
+        String bodyPath = parameterName != null && parameterName.startsWith("body:")
+                ? parameterName.substring("body:".length())
+                : null;
+        if (body != null && bodyPath != null) {
+            String updatedBody = replaceJsonField(body, bodyPath, matchedValue, "${" + variableName + "}");
+            if (updatedBody != null) {
+                body = updatedBody;
+            } else if (highUniqueness && body.contains(matchedValue)) {
                 body = body.replace(matchedValue, "${" + variableName + "}");
             }
-            if (path != null) {
-                String updatedPath = replacePathPlaceholder(path, parameterName, variableName, matchedValue);
-                if (updatedPath != null) {
-                    path = updatedPath;
-                }
-            }
+        } else if (body != null && highUniqueness && body.contains(matchedValue)) {
+            body = body.replace(matchedValue, "${" + variableName + "}");
+        }
+
+        if (parameterName != null && parameterName.startsWith("path:")) {
+            path = replacePathSegment(path, parameterName.substring("path:".length()), variableName);
         }
 
         return new ScenarioConfig(
@@ -305,63 +364,102 @@ public class HarParserStrategy implements StressConfigParserStrategy {
                 scenario.extractedVariables(),
                 scenario.pathTemplate(),
                 scenario.bodyTemplate(),
-                scenario.variableOverrides()
+                scenario.variableOverrides(),
+                scenario.responseAssertions()
         );
     }
 
-    private String replacePathPlaceholder(String path, String parameterName, String variableName, String matchedValue) {
-        if (path == null || path.isBlank()) {
+    private String replacePathSegment(String path, String rawIndex, String variableName) {
+        if (path == null || path.isBlank() || !rawIndex.matches("\\d+")) {
             return path;
         }
-        if (matchedValue != null && !matchedValue.isBlank() && path.contains(matchedValue)) {
-            return path.replace(matchedValue, "${" + variableName + "}");
-        }
-
-        Set<String> candidateNames = new LinkedHashSet<>();
-        if (parameterName != null && !parameterName.isBlank()) {
-            candidateNames.add(parameterName.trim());
-        }
-        if (variableName != null && !variableName.isBlank()) {
-            candidateNames.add(variableName.trim());
-        }
-        Pattern placeholderPattern = Pattern.compile("(?<!\\$)\\{([A-Za-z_$][A-Za-z0-9_$-]*)}");
-        Matcher matcher = placeholderPattern.matcher(path);
-        StringBuffer updated = new StringBuffer();
-        boolean replaced = false;
-        while (matcher.find()) {
-            String placeholderName = matcher.group(1);
-            if (candidateNames.stream().anyMatch(candidate -> samePlaceholderName(candidate, placeholderName))) {
-                matcher.appendReplacement(updated, Matcher.quoteReplacement("${" + variableName + "}"));
-                replaced = true;
-            } else if (!replaced && !candidateNames.isEmpty()) {
-                matcher.appendReplacement(updated, Matcher.quoteReplacement("${" + variableName + "}"));
-                replaced = true;
-            } else {
-                matcher.appendReplacement(updated, Matcher.quoteReplacement(matcher.group(0)));
+        int targetIndex = Integer.parseInt(rawIndex);
+        String[] segments = path.split("/", -1);
+        int index = 0;
+        for (int i = 0; i < segments.length; i++) {
+            if (segments[i].isBlank()) {
+                continue;
+            }
+            if (index++ == targetIndex && segments[i].matches("\\{[^{}]+}")) {
+                segments[i] = "${" + variableName + "}";
+                return String.join("/", segments);
             }
         }
-        matcher.appendTail(updated);
-        return replaced ? updated.toString() : path;
+        return path;
     }
 
-    private boolean samePlaceholderName(String candidate, String placeholderName) {
-        if (candidate == null || placeholderName == null) {
-            return false;
+    private String replaceJsonField(String body, String fieldPath, String expectedValue, String replacement) {
+        try {
+            JsonNode root = OBJECT_MAPPER.readTree(body);
+            List<String> segments = parseJsonFieldPath(fieldPath);
+            if (segments.isEmpty()) {
+                return null;
+            }
+            JsonNode current = root;
+            for (int i = 0; i < segments.size() - 1; i++) {
+                String segment = segments.get(i);
+                current = current.isArray() && segment.matches("\\d+")
+                        ? current.path(Integer.parseInt(segment))
+                        : current.path(segment);
+            }
+            String leaf = segments.get(segments.size() - 1);
+            JsonNode existing = current.isArray() && leaf.matches("\\d+")
+                    ? current.path(Integer.parseInt(leaf))
+                    : current.path(leaf);
+            if (!existing.isValueNode()
+                    || !(existing.asText().equals(expectedValue)
+                    || HarSanitizer.REDACTED.equals(existing.asText()))) {
+                return null;
+            }
+            if (current.isObject()) {
+                ((com.fasterxml.jackson.databind.node.ObjectNode) current).put(leaf, replacement);
+            } else if (current.isArray() && leaf.matches("\\d+")) {
+                ((com.fasterxml.jackson.databind.node.ArrayNode) current)
+                        .set(Integer.parseInt(leaf), OBJECT_MAPPER.getNodeFactory().textNode(replacement));
+            } else {
+                return null;
+            }
+            return OBJECT_MAPPER.writeValueAsString(root);
+        } catch (Exception ignored) {
+            return null;
         }
-        String normalizedCandidate = candidate.trim();
-        String normalizedPlaceholder = placeholderName.trim();
-        if (normalizedCandidate.equalsIgnoreCase(normalizedPlaceholder)) {
-            return true;
-        }
-        return normalizedCandidate.replaceAll("[^A-Za-z0-9_$-]", "_")
-                .equalsIgnoreCase(normalizedPlaceholder.replaceAll("[^A-Za-z0-9_$-]", "_"));
     }
 
-    private boolean canSafelyReplace(String value) {
-        if (value == null || value.isBlank()) {
-            return false;
+    private List<String> parseJsonFieldPath(String path) {
+        List<String> segments = new ArrayList<>();
+        int cursor = 0;
+        while (cursor < path.length()) {
+            char current = path.charAt(cursor);
+            if (current == '.') {
+                cursor++;
+                continue;
+            }
+            if (current == '[') {
+                int closing = path.indexOf(']', cursor + 1);
+                if (closing < 0) {
+                    return List.of();
+                }
+                String segment = path.substring(cursor + 1, closing);
+                if (segment.length() >= 2 && (segment.charAt(0) == '\'' || segment.charAt(0) == '"')) {
+                    char quote = segment.charAt(0);
+                    if (segment.charAt(segment.length() - 1) != quote) {
+                        return List.of();
+                    }
+                    segment = segment.substring(1, segment.length() - 1)
+                            .replace("\\" + quote, String.valueOf(quote))
+                            .replace("\\\\", "\\");
+                }
+                segments.add(segment);
+                cursor = closing + 1;
+                continue;
+            }
+            int start = cursor;
+            while (cursor < path.length() && path.charAt(cursor) != '.' && path.charAt(cursor) != '[') {
+                cursor++;
+            }
+            segments.add(path.substring(start, cursor));
         }
-        return value.length() <= 256 && value.matches("[A-Za-z0-9_:/.-]{1,256}");
+        return segments;
     }
 
     private String extractResponseBody(JsonNode responseNode) {
@@ -371,6 +469,22 @@ public class HarParserStrategy implements StressConfigParserStrategy {
         JsonNode content = responseNode.path("content");
         String text = content.path("text").asText(null);
         return HarCorrelationScanner.capBody(text);
+    }
+
+    private Map<String, String> buildResponseAssertions(String responseBody) {
+        if (responseBody == null || responseBody.isBlank()) {
+            return Map.of();
+        }
+        try {
+            JsonNode root = OBJECT_MAPPER.readTree(responseBody);
+            JsonNode success = root.path("success");
+            if (success.isBoolean() && !success.booleanValue()) {
+                return Map.of("$.success", "true");
+            }
+        } catch (Exception ignored) {
+            return Map.of();
+        }
+        return Map.of();
     }
 
     private Map<String, List<String>> extractResponseHeaders(JsonNode responseNode) {

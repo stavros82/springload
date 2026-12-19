@@ -4,6 +4,7 @@ import com.springload.dto.ScenarioConfig;
 import com.springload.dto.StressConfig;
 import com.springload.dto.TestReport;
 import com.springload.util.DynamicVariableResolver;
+import com.springload.util.correlation.ScenarioResponseValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -170,8 +171,9 @@ public class ReactiveLoadExecutionService implements LoadExecutionService {
             var resolvedHeaders = DynamicVariableResolver.resolveHeaders(scenario.headers(), flowVariables);
             String resolvedBody = DynamicVariableResolver.resolve(scenario.body(), flowVariables);
 
-            if (DynamicVariableResolver.hasUnresolvedVariables(resolvedPath)) {
-                log.warn("Skipping '{}' because path '{}' still contains unresolved flow variables. Ensure the extracting scenario is enabled and runs before this request.",
+            if (DynamicVariableResolver.hasUnresolvedRequestVariables(
+                    resolvedPath, scenario.queryParams(), resolvedHeaders, resolvedBody, flowVariables)) {
+                log.warn("Skipping '{}' because its request still contains unresolved flow variables. Ensure the extracting scenario is enabled and runs before this request.",
                         scenario.method(), scenario.path());
                 return Mono.empty();
             }
@@ -188,11 +190,20 @@ public class ReactiveLoadExecutionService implements LoadExecutionService {
             return requestSpec
                     .exchangeToMono(response -> response.bodyToMono(String.class)
                             .defaultIfEmpty("")
-                            .doOnNext(body -> flowVariables.putAll(DynamicVariableResolver.extract(
-                                    scenario.extractedVariables(), body, response.headers().asHttpHeaders())))
-                            .doOnNext(body -> recordLatencyAndStatus(
-                                    response.statusCode().is2xxSuccessful(), reqStart, latencies,
-                                    requestCounter, errorCounter))
+                            .doOnNext(body -> {
+                                if (scenario.extractedVariables() != null) {
+                                    scenario.extractedVariables().keySet().forEach(flowVariables::remove);
+                                }
+                                ScenarioResponseValidator.Result validation = ScenarioResponseValidator.validate(
+                                        scenario, body, response.headers().asHttpHeaders());
+                                flowVariables.putAll(validation.extractedVariables());
+                                if (!validation.passed()) {
+                                    emitValidationFailure(emitter, scenario, validation.failures());
+                                }
+                                recordLatencyAndStatus(
+                                        response.statusCode().is2xxSuccessful() && validation.passed(), reqStart,
+                                        latencies, requestCounter, errorCounter);
+                            })
                             .then())
                     .onErrorResume(e -> {
                         errorCounter.incrementAndGet();
@@ -221,6 +232,24 @@ public class ReactiveLoadExecutionService implements LoadExecutionService {
                     )));
         } catch (Exception ignored) {
             // Best effort only; client may have disconnected.
+        }
+    }
+
+    private void emitValidationFailure(SseEmitter emitter, ScenarioConfig scenario, List<String> failures) {
+        String status = failures.stream().anyMatch(failure -> failure.startsWith("Contract regression:"))
+                ? "CONTRACT_REGRESSION_FAILURE"
+                : "RESPONSE_ASSERTION_FAILURE";
+        try {
+            emitter.send(SseEmitter.event()
+                    .name("error")
+                    .data(Map.of(
+                            "status", status,
+                            "scenario", scenario.name(),
+                            "message", String.join(" ", failures),
+                            "hint", "Check the upstream response schema and the configured extraction/assertion selectors."
+                    )));
+        } catch (Exception ignored) {
+            // Client may have disconnected.
         }
     }
 

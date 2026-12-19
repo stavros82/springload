@@ -3,6 +3,7 @@ package com.springload.service;
 import com.springload.dto.ScenarioConfig;
 import com.springload.dto.StressConfig;
 import com.springload.util.DynamicVariableResolver;
+import com.springload.util.correlation.ScenarioResponseValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -165,8 +166,9 @@ public class VirtualThreadsLoadExecutionService implements LoadExecutionService 
             String resolvedBody = DynamicVariableResolver.resolve(scenario.body(), flowVariables);
 
             try {
-                if (DynamicVariableResolver.hasUnresolvedVariables(resolvedPath)) {
-                    log.warn("Skipping '{}' because path '{}' still contains unresolved flow variables. Ensure the extracting scenario is enabled and runs before this request.",
+                if (DynamicVariableResolver.hasUnresolvedRequestVariables(
+                        resolvedPath, scenario.queryParams(), resolvedHeaders, resolvedBody, flowVariables)) {
+                    log.warn("Skipping '{}' because its request still contains unresolved flow variables. Ensure the extracting scenario is enabled and runs before this request.",
                             method, scenario.path());
                     return;
                 }
@@ -174,11 +176,18 @@ public class VirtualThreadsLoadExecutionService implements LoadExecutionService 
                 long reqStart = System.currentTimeMillis();
                 HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
                 long reqDuration = System.currentTimeMillis() - reqStart;
-                flowVariables.putAll(DynamicVariableResolver.extract(
-                        scenario.extractedVariables(), response.body(), response.headers()));
+                if (scenario.extractedVariables() != null) {
+                    scenario.extractedVariables().keySet().forEach(flowVariables::remove);
+                }
+                ScenarioResponseValidator.Result validation = ScenarioResponseValidator.validate(
+                        scenario, response.body(), response.headers().map());
+                flowVariables.putAll(validation.extractedVariables());
+                if (!validation.passed()) {
+                    emitValidationFailure(emitter, scenario, validation.failures());
+                }
 
                 latencies.add(reqDuration);
-                handleResponse(response, method, fullUrl, reqDuration, requestCounter, errorCounter);
+                handleResponse(response, method, fullUrl, reqDuration, requestCounter, errorCounter, validation.passed());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
@@ -212,6 +221,24 @@ public class VirtualThreadsLoadExecutionService implements LoadExecutionService 
         }
     }
 
+    private void emitValidationFailure(SseEmitter emitter, ScenarioConfig scenario, List<String> failures) {
+        String status = failures.stream().anyMatch(failure -> failure.startsWith("Contract regression:"))
+                ? "CONTRACT_REGRESSION_FAILURE"
+                : "RESPONSE_ASSERTION_FAILURE";
+        try {
+            emitter.send(SseEmitter.event()
+                    .name("error")
+                    .data(Map.of(
+                            "status", status,
+                            "scenario", scenario.name(),
+                            "message", String.join(" ", failures),
+                            "hint", "Check the upstream response schema and the configured extraction/assertion selectors."
+                    )));
+        } catch (IOException ignored) {
+            // Client disconnected; best-effort only.
+        }
+    }
+
     private HttpRequest buildHttpRequest(Map<String, String> headers, String body, String fullUrl, String method) {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(fullUrl))
@@ -234,17 +261,23 @@ public class VirtualThreadsLoadExecutionService implements LoadExecutionService 
     }
 
     private void handleResponse(HttpResponse<String> response, String method, String fullUrl,
-                                long reqDuration, AtomicLong requestCounter, AtomicLong errorCounter) {
+                                long reqDuration, AtomicLong requestCounter, AtomicLong errorCounter,
+                                boolean validationPassed) {
         int status = response.statusCode();
-        if (status >= 200 && status < 400) {
+        if (status >= 200 && status < 400 && validationPassed) {
             long currentCount = requestCounter.incrementAndGet();
             log.debug("SUCCESS [{}] -> {} {} (Duration: {} ms, Total OK: {})",
                     status, method, fullUrl, reqDuration, currentCount);
         } else {
             long currentErrors = errorCounter.incrementAndGet();
-            String preview = extractResponseBodyPreview(response);
-            log.warn("HTTP ERROR [{}] -> {} {} | Response Body: {} (Total Errors: {})",
-                    status, method, fullUrl, preview, currentErrors);
+            if (status >= 200 && status < 400) {
+                log.warn("Response contract validation failed [{}] -> {} {} (Total Errors: {})",
+                        status, method, fullUrl, currentErrors);
+            } else {
+                String preview = extractResponseBodyPreview(response);
+                log.warn("HTTP ERROR [{}] -> {} {} | Response Body: {} (Total Errors: {})",
+                        status, method, fullUrl, preview, currentErrors);
+            }
         }
     }
 

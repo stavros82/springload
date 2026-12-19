@@ -1,7 +1,10 @@
 package com.springload.strategy;
 
+import com.springload.dto.ScenarioConfig;
+import com.springload.util.DynamicVariableResolver;
 import com.springload.util.correlation.ExtractorPathBuilder;
 import com.springload.util.correlation.HarCorrelationScanner;
+import com.springload.util.correlation.ScenarioResponseValidator;
 import com.springload.util.correlation.UniquenessScorer;
 import org.junit.jupiter.api.Test;
 
@@ -103,6 +106,32 @@ class HarAutoCorrelationTest {
         assertTrue(results.stream().noneMatch(match -> match.value() != null && match.value().startsWith("item")));
     }
 
+    @Test
+    void correlatesSingleDigitIdsOnlyAtExactJsonScalarBoundaries() {
+        List<HarCorrelationScanner.HarEntry> entries = List.of(
+                new HarCorrelationScanner.HarEntry(
+                        "https://app.example.com/login",
+                        Map.of(),
+                        Map.of(),
+                        null,
+                        "{\"id\":1,\"count\":12}",
+                        Map.of()),
+                new HarCorrelationScanner.HarEntry(
+                        "https://app.example.com/items?id=1&count=12",
+                        Map.of("id", "1", "count", "12"),
+                        Map.of(),
+                        null,
+                        "{}",
+                        Map.of()));
+
+        List<HarCorrelationScanner.CorrelationMatch> matches = HarCorrelationScanner.scan(entries);
+
+        assertTrue(matches.stream().anyMatch(match ->
+                match.value().equals("1") && match.parameterName().equals("query:id")));
+        assertFalse(matches.stream().anyMatch(match ->
+                match.value().equals("1") && match.parameterName().equals("query:count")));
+    }
+
 
     @Test
     void buildsJsonPathAndHeaderSelectorsAndProofsExtraction() {
@@ -121,5 +150,35 @@ class HarAutoCorrelationTest {
         String regex = ExtractorPathBuilder.buildRegexFallback(token);
         assertNotNull(regex);
         assertTrue(ExtractorPathBuilder.validateExtraction(responseBody, regex, token));
+    }
+
+    @Test
+    void buildsProofableSecretFreeSelectorsForSpecialJsonKeysAndTextTokens() {
+        String token = "abc123.jwt.token";
+        String body = "{\"weird.key\":[{\"auth token\":\"" + token + "\"}]}";
+        String path = ExtractorPathBuilder.buildJsonPath(body, token);
+
+        assertEquals("$['weird.key'][0]['auth token']", path);
+        assertTrue(ExtractorPathBuilder.validateExtraction(body, path, token));
+        assertEquals(token, DynamicVariableResolver.extract(Map.of("token", path), body, Map.of()).get("token"));
+
+        String regex = ExtractorPathBuilder.buildRegexFallback(token);
+        assertFalse(regex.contains(token));
+        assertTrue(ExtractorPathBuilder.validateExtraction("token=" + token, regex, token));
+        assertFalse(ExtractorPathBuilder.validateExtraction("token=other", regex, token));
+    }
+
+    @Test
+    void reportsMissingCorrelationsAndFailedSoftAssertions() {
+        ScenarioConfig scenario = new ScenarioConfig(
+                "GET /login", "GET", "/login", 1, Map.of(), Map.of(), null, true, true,
+                Map.of("sessionToken", "$.token"), null, null, null, Map.of("$.success", "true"));
+
+        ScenarioResponseValidator.Result result = ScenarioResponseValidator.validate(
+                scenario, "{\"success\":false}", Map.of());
+
+        assertFalse(result.passed());
+        assertTrue(result.failures().stream().anyMatch(message -> message.startsWith("Contract regression:")));
+        assertTrue(result.failures().stream().anyMatch(message -> message.startsWith("Response assertion failed")));
     }
 }

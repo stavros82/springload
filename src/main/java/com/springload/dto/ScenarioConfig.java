@@ -18,8 +18,27 @@ public record ScenarioConfig(
     Map<String, String> extractedVariables,
     String pathTemplate,
     String bodyTemplate,
-    Map<String, String> variableOverrides
+    Map<String, String> variableOverrides,
+    Map<String, String> responseAssertions
 ) {
+    public ScenarioConfig(
+            String name,
+            String method,
+            String path,
+            int weight,
+            Map<String, String> headers,
+            Map<String, String> queryParams,
+            String body,
+            boolean enabled,
+            Boolean active,
+            Map<String, String> extractedVariables,
+            String pathTemplate,
+            String bodyTemplate,
+            Map<String, String> variableOverrides) {
+        this(name, method, path, weight, headers, queryParams, body, enabled, active,
+                extractedVariables, pathTemplate, bodyTemplate, variableOverrides, Map.of());
+    }
+
     public boolean isActive() {
         return active != null ? active : enabled;
     }

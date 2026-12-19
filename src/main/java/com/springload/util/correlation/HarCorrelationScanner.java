@@ -24,7 +24,6 @@ public final class HarCorrelationScanner {
     private static final Pattern STATIC_ASSET_PATTERN = Pattern.compile(
             "(?i)(?:^|/)[^/?#]+\\.(?:css|js|mjs|cjs|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|eot|map)(?:\\?.*)?$");
     private static final Pattern TOKEN_PATTERN = Pattern.compile("[A-Za-z0-9_.:/-]{6,}");
-    private static final Pattern NUMERIC_ID_PATTERN = Pattern.compile("\\d{4,18}");
     private static final Set<String> THIRD_PARTY_HOSTS = Set.of(
             "google-analytics.com",
             "googletagmanager.com",
@@ -112,12 +111,10 @@ public final class HarCorrelationScanner {
         }
 
         List<HarEntry> filteredEntries = filterStaticAssetEntries(entries);
-        List<Map<String, String>> requestValues = new ArrayList<>(filteredEntries.size());
         Map<String, List<RequestOccurrence>> occurrencesByValue = new LinkedHashMap<>();
 
         for (int i = 0; i < filteredEntries.size(); i++) {
             Map<String, String> parameters = collectRequestParameters(filteredEntries.get(i));
-            requestValues.add(parameters);
             for (Map.Entry<String, String> parameter : parameters.entrySet()) {
                 String value = parameter.getValue();
                 if (!isCorrelatableRequestValue(value)) {
@@ -151,9 +148,6 @@ public final class HarCorrelationScanner {
                 boolean highUniqueness = UniquenessScorer.score(normalizedValue) == UniquenessScorer.UniquenessLevel.HIGH;
                 for (RequestOccurrence occurrence : occurrenceEntry.getValue()) {
                     if (occurrence.index() <= i) {
-                        continue;
-                    }
-                    if (!highUniqueness && !hasNumericBoundary(source.responseBody(), normalizedValue)) {
                         continue;
                     }
                     matches.add(new CorrelationMatch(
@@ -238,26 +232,35 @@ public final class HarCorrelationScanner {
             }
         }
         String body = source.responseBody();
-        return body != null && !body.isBlank() && body.contains(value);
-    }
-
-    private static boolean hasNumericBoundary(String body, String value) {
-        if (body == null || value == null || value.isBlank()) {
+        if (body == null || body.isBlank()) {
             return false;
         }
-        int fromIndex = 0;
-        while (fromIndex < body.length()) {
-            int index = body.indexOf(value, fromIndex);
-            if (index < 0) {
-                return false;
+        return UniquenessScorer.score(value) == UniquenessScorer.UniquenessLevel.HIGH
+                ? body.contains(value)
+                : containsExactJsonScalar(body, value);
+    }
+
+    private static boolean containsExactJsonScalar(String body, String expected) {
+        try {
+            return containsExactJsonScalar(JSON.readTree(body), expected);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean containsExactJsonScalar(JsonNode node, String expected) {
+        if (node == null || node.isNull()) {
+            return false;
+        }
+        if (node.isValueNode()) {
+            return expected.equals(node.asText());
+        }
+        if (node.isContainerNode()) {
+            for (JsonNode child : node) {
+                if (containsExactJsonScalar(child, expected)) {
+                    return true;
+                }
             }
-            boolean leftOk = index == 0 || !Character.isDigit(body.charAt(index - 1));
-            int end = index + value.length();
-            boolean rightOk = end >= body.length() || !Character.isDigit(body.charAt(end));
-            if (leftOk && rightOk) {
-                return true;
-            }
-            fromIndex = index + value.length();
         }
         return false;
     }
@@ -270,7 +273,7 @@ public final class HarCorrelationScanner {
         if (normalized.length() > MAX_CANDIDATE_LENGTH) {
             return false;
         }
-        if (NUMERIC_ID_PATTERN.matcher(normalized).matches()) {
+        if (normalized.matches("\\d{1,18}")) {
             return true;
         }
         if (normalized.length() < 6) {
@@ -285,19 +288,20 @@ public final class HarCorrelationScanner {
             return values;
         }
         if (entry.requestParameters() != null) {
-            values.putAll(entry.requestParameters());
+            entry.requestParameters().forEach((name, value) -> values.put("query:" + name, value));
         }
         if (entry.requestHeaders() != null) {
             for (Map.Entry<String, String> header : entry.requestHeaders().entrySet()) {
                 if (header.getKey() != null && NON_CORRELATED_HEADERS.contains(header.getKey().toLowerCase(Locale.ROOT))) {
                     continue;
                 }
-                values.put(header.getKey(), header.getValue());
+                values.put("header:" + header.getKey(), header.getValue());
             }
         }
         addUrlBoundValues(entry.requestUrl(), values);
         if (entry.requestBody() != null && !entry.requestBody().isBlank()) {
-            values.putAll(parseStructuredValues(entry.requestBody()));
+            parseStructuredValues(entry.requestBody())
+                    .forEach((name, value) -> values.put("body:" + name, value));
         }
         return values;
     }
@@ -310,13 +314,15 @@ public final class HarCorrelationScanner {
             URI uri = URI.create(requestUrl);
             String path = uri.getPath();
             if (path != null) {
+                int segmentIndex = 0;
                 for (String segment : path.split("/")) {
                     if (segment == null || segment.isBlank()) {
                         continue;
                     }
                     if (isCorrelatableRequestValue(segment)) {
-                        values.putIfAbsent("path:" + segment, segment);
+                        values.putIfAbsent("path:" + segmentIndex, segment);
                     }
+                    segmentIndex++;
                 }
             }
         } catch (Exception ignored) {
@@ -359,7 +365,7 @@ public final class HarCorrelationScanner {
                 if (values.size() >= MAX_TOKEN_MATCHES) {
                     return;
                 }
-                String nestedPath = path.isEmpty() ? entry.getKey() : path + "." + entry.getKey();
+                String nestedPath = appendJsonProperty(path, entry.getKey());
                 collectJsonValues(entry.getValue(), values, nestedPath);
             });
             return;
@@ -370,7 +376,7 @@ public final class HarCorrelationScanner {
                 if (values.size() >= MAX_TOKEN_MATCHES) {
                     return;
                 }
-                String nestedPath = path.isEmpty() ? String.valueOf(index) : path + "." + index;
+                String nestedPath = path + "[" + index + "]";
                 collectJsonValues(child, values, nestedPath);
                 index++;
             }
@@ -382,6 +388,13 @@ public final class HarCorrelationScanner {
                 values.put(path.isEmpty() ? text : path, text);
             }
         }
+    }
+
+    private static String appendJsonProperty(String path, String key) {
+        if (key.matches("[A-Za-z_$][A-Za-z0-9_$]*")) {
+            return path.isEmpty() ? key : path + "." + key;
+        }
+        return path + "['" + key.replace("\\", "\\\\").replace("'", "\\'") + "']";
     }
 
     public static String capBody(String body) {

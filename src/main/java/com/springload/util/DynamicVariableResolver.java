@@ -226,6 +226,20 @@ public final class DynamicVariableResolver {
         return template != null && (UNRESOLVED.matcher(template).find() || PATH_VARIABLE.matcher(template).find());
     }
 
+    public static boolean hasUnresolvedRequestVariables(
+            String path, Map<String, String> queryParams, Map<String, String> headers, String body,
+            Map<String, String> variables) {
+        if (hasUnresolvedVariables(path) || hasUnresolvedVariables(body)) {
+            return true;
+        }
+        if (queryParams != null && queryParams.entrySet().stream().anyMatch(entry ->
+                hasUnresolvedVariables(resolve(entry.getKey(), variables))
+                        || hasUnresolvedVariables(resolve(entry.getValue(), variables)))) {
+            return true;
+        }
+        return headers != null && headers.values().stream().anyMatch(DynamicVariableResolver::hasUnresolvedVariables);
+    }
+
     public static Map<String, String> resolveHeaders(Map<String, String> headers) {
         return resolveHeaders(headers, Map.of());
     }
@@ -286,6 +300,9 @@ public final class DynamicVariableResolver {
             }
             if (selector.startsWith("header:")) {
                 String headerName = selector.substring("header:".length());
+                if (responseHeaders == null) {
+                    continue;
+                }
                 responseHeaders.entrySet().stream()
                         .filter(entry -> entry.getKey().equalsIgnoreCase(headerName))
                         .findFirst()
@@ -293,22 +310,24 @@ public final class DynamicVariableResolver {
                         .ifPresent(value -> values.put(extraction.getKey(), value));
                 continue;
             }
-            if (responseBody == null || responseBody.isBlank() || !selector.startsWith("$")) {
+            if (responseBody == null || responseBody.isBlank()) {
                 continue;
             }
             try {
-                if (json == null) {
-                    json = JSON.readTree(responseBody);
-                }
-                JsonNode value = json;
-                for (String segment : selector.substring(1).split("\\.")) {
-                    if (!segment.isEmpty()) {
-                        value = value.path(segment);
+                if (selector.startsWith("$")) {
+                    if (json == null) {
+                        json = JSON.readTree(responseBody);
                     }
-                }
-                if (!value.isMissingNode() && !value.isNull()) {
-                    values.put(extraction.getKey(),
-                            value.isValueNode() ? value.asText() : value.toString());
+                    JsonNode value = resolveJsonSelector(json, selector);
+                    if (value != null && !value.isMissingNode() && !value.isNull()) {
+                        values.put(extraction.getKey(),
+                                value.isValueNode() ? value.asText() : value.toString());
+                    }
+                } else {
+                    var matcher = Pattern.compile(selector, Pattern.DOTALL).matcher(responseBody);
+                    if (matcher.find() && matcher.groupCount() > 0) {
+                        values.put(extraction.getKey(), matcher.group(1));
+                    }
                 }
             } catch (Exception ignored) {
                 // A response that does not match an extraction must not corrupt flow state.
@@ -320,6 +339,54 @@ public final class DynamicVariableResolver {
     public static Map<String, String> extract(
             Map<String, String> extractions, String responseBody, HttpHeaders responseHeaders) {
         return extract(extractions, responseBody, responseHeaders.map());
+    }
+
+    private static JsonNode resolveJsonSelector(JsonNode root, String selector) {
+        JsonNode current = root;
+        int cursor = 1;
+        while (cursor < selector.length()) {
+            char marker = selector.charAt(cursor);
+            if (marker == '.') {
+                int start = ++cursor;
+                while (cursor < selector.length() && selector.charAt(cursor) != '.' && selector.charAt(cursor) != '[') {
+                    cursor++;
+                }
+                if (start == cursor) {
+                    return null;
+                }
+                current = current.path(selector.substring(start, cursor));
+            } else if (marker == '[') {
+                int closing = selector.indexOf(']', cursor + 1);
+                if (closing < 0) {
+                    return null;
+                }
+                String key = selector.substring(cursor + 1, closing);
+                if (key.matches("\\d+")) {
+                    if (!current.isArray()) {
+                        return null;
+                    }
+                    current = current.path(Integer.parseInt(key));
+                } else if (key.length() >= 2 && (key.charAt(0) == '\'' || key.charAt(0) == '"')) {
+                    char quote = key.charAt(0);
+                    if (key.charAt(key.length() - 1) != quote) {
+                        return null;
+                    }
+                    String property = key.substring(1, key.length() - 1)
+                            .replace("\\" + quote, String.valueOf(quote))
+                            .replace("\\\\", "\\");
+                    current = current.path(property);
+                } else {
+                    return null;
+                }
+                cursor = closing + 1;
+            } else {
+                return null;
+            }
+            if (current.isMissingNode() || current.isNull()) {
+                return null;
+            }
+        }
+        return current;
     }
 
     private static String replaceRandomRanges(String input, Function<Matcher, String> replacer) {

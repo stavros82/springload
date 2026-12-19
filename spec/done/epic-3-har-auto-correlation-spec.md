@@ -41,7 +41,7 @@ For each high-scoring candidate, construct a valid, precise extraction selector 
 ---
 
 ## 4. Verification Protocol (DoD)
-- [ ] Importing a multi-step login/retrieve HAR trace successfully auto-extracts the dynamic token into a route `extract` mapping [cite: 26, 152].
-- [ ] Downstream routes are parameterized with matching dynamic variables `${variable}` [cite: 26, 154].
-- [ ] Low-entropy strings (e.g. database ID `1`) are not replaced globally across unrelated fields [cite: 5].
-- [ ] Unit tests verify end-to-end trace correlation accuracy on mock HAR inputs [cite: 149].
+- [x] Importing a multi-step login/retrieve HAR trace successfully auto-extracts the dynamic token into a route `extract` mapping [cite: 26, 152].
+- [x] Downstream routes are parameterized with matching dynamic variables `${variable}` [cite: 26, 154].
+- [x] Low-entropy strings (e.g. database ID `1`) are not replaced globally across unrelated fields [cite: 5].
+- [x] Unit tests verify end-to-end trace correlation accuracy on mock HAR inputs [cite: 149].

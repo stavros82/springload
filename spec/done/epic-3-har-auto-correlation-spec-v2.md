@@ -29,7 +29,7 @@ The goal of **Epic 3** is to implement a **Probabilistic Auto-Correlation Engine
 
 #### Sub-Issue 3.1: `[Backend] HAR Ingestion: Noise Filtering, Value Matcher & Uniqueness Scorer`
 * **Target Copilot Cost:** ~20–25% of free quota
-* **Status:** PENDING (Ready for September Sprint)
+* **Status:** COMPLETE
 
 **Technical Specifications:**
 1. **Noise Filtering Pass:** Prior to correlation scanning, filter out entries targeting static assets (`.css`, `.js`, `.png`, `.jpg`, `.gif`, `.svg`, `.woff2`, `.ico`) and non-SUT third-party domains (analytics, fonts, external CDNs) [cite: 4, 22].
@@ -53,7 +53,7 @@ Please implement Sub-Issue 3.1 for SpringLoad:
 
 #### Sub-Issue 3.2: `[Backend] HAR Ingestion: Dynamic Extraction Path Generation & Proofing`
 * **Target Copilot Cost:** ~15–20% of free quota
-* **Status:** PENDING (Ready for September Sprint)
+* **Status:** COMPLETE
 
 **Technical Specifications:**
 1. **Precision Extractor Builder:**
@@ -77,7 +77,7 @@ Please implement Sub-Issue 3.2 for SpringLoad:
 ### 📅 PHASE 2: October 1st Reset Sprint (Fresh Credit Quota)
 
 #### Sub-Issue 3.3: `[Backend] HAR Ingestion: Dynamic Parameterisation, Blueprint Export & Contract Regression Testing`
-* **Status:** SCHEDULED (October 1st Reset)
+* **Status:** COMPLETE
 
 **Technical Specifications:**
 1. **Dynamic Parameter Substitution:** Substitute hardcoded target strings in downstream request URLs, headers, and JSON bodies with dynamic variable placeholders `${var_name}` [cite: 6, 26, 154].
@@ -97,7 +97,7 @@ Please implement Sub-Issue 3.3 for SpringLoad:
 ---
 
 #### Sub-Issue 3.4 (Security Add-on): `[Backend] HAR Sanitization & Sensitive Header Masking`
-* **Status:** SCHEDULED (October 1st Reset)
+* **Status:** COMPLETE
 
 **Technical Specifications:**
 1. **Ingestion-Time Sanitizer:** Implement client-side or ingest-time sanitization (Cloudflare HAR Sanitizer pattern) [cite: 46, 118].
@@ -106,9 +106,11 @@ Please implement Sub-Issue 3.3 for SpringLoad:
 ---
 
 ## 4. Definition of Done (DoD)
-- [ ] Static assets (`.js`, `.css`, images) are cleanly filtered out during HAR ingestion [cite: 4, 22].
-- [ ] High-entropy values (UUIDs, JWTs) are correctly scored and parameterized globally [cite: 5, 154].
-- [ ] Low-entropy values (simple IDs like `1`) are localized to strict JSONPath boundaries [cite: 5, 6].
-- [ ] Generated JSONPath and Header extraction rules pass the proofing verification check against source responses [cite: 6, 7].
-- [ ] Exported `stress.yaml` blueprints contain valid `extract` mappings and `${var}` placeholders [cite: 26, 153, 154].
-- [ ] End-to-end unit tests pass in `HarAutoCorrelationTest.java` [cite: 149].
+- [x] Static assets (`.js`, `.css`, images) are cleanly filtered out during HAR ingestion [cite: 4, 22].
+- [x] High-entropy values (UUIDs, JWTs) are correctly scored and parameterized globally [cite: 5, 154].
+- [x] Low-entropy values (simple IDs like `1`) are localized to strict JSONPath boundaries [cite: 5, 6].
+- [x] Generated JSONPath and Header extraction rules pass the proofing verification check against source responses [cite: 6, 7].
+- [x] Exported `stress.yaml` blueprints contain valid `extract` mappings and `${var}` placeholders [cite: 26, 153, 154].
+- [x] End-to-end unit tests pass in `HarAutoCorrelationTest.java` [cite: 149].
+
+Implementation notes: HAR imports infer a `$.success == true` response assertion when the captured response reports `success: false`. Both execution engines invalidate stale extracted values before each extraction attempt, emit a `CONTRACT_REGRESSION_FAILURE` when a declared selector no longer resolves, and skip dependent requests that still contain unresolved variables. Sensitive request headers are omitted and sensitive query/body fields are redacted as `[REDACTED]`; a correlated value is retained only as a variable placeholder backed by a proofed extraction selector.
